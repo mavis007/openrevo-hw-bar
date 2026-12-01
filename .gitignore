@@ -1,0 +1,28 @@
+# 编译中间产物
+*.pdb
+*.obj
+*.ilk
+*.exp
+*.lib
+
+# 运行日志
+*.log
+
+# 本地备份
+*.bak_*
+*.broken-*
+
+# DSH 工作区残留
+_repaired_session.*
+_backup/
+
+# 系统文件
+Thumbs.db
+desktop.ini
+.DS_Store
+
+# 编辑器
+.vscode/
+.idea/
+*.swp
+*.swo

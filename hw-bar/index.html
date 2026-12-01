@@ -1,0 +1,298 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>Hardware Bar</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; user-select: none; -webkit-user-select: none; }
+
+  :root {
+    --fg: #1b1b1b;
+    --dim: #6b6b6b;
+    --warm: #c2410c;
+    --hot: #b91c1c;
+    --up: #15803d;
+    --down: #1d4ed8;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --fg: #f2f2f2;
+      --dim: #9a9a9a;
+      --warm: #ffb74d;
+      --hot: #ff6b6b;
+      --up: #6ccb5f;
+      --down: #6cb8ff;
+    }
+  }
+
+  html, body {
+    width: 100vw; height: 100vh; overflow: hidden;
+    background: transparent;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: auto;
+    -webkit-app-region: drag;
+  }
+
+  #bar {
+    width: max-content;
+    height: 100%;
+    background: transparent;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    gap: 9px;
+    padding: 0 8px 0 7px;
+    color: var(--fg);
+    font-family: 'Segoe UI Variable Text', 'Segoe UI Variable', 'Segoe UI', 'Microsoft YaHei UI', sans-serif;
+    font-size: 14px;
+    line-height: 1.08;
+    white-space: nowrap;
+  }
+
+  .col-main {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .row {
+    display: flex;
+    align-items: baseline;
+    gap: 9px;
+  }
+
+  .item { display: inline-flex; align-items: baseline; gap: 1px; }
+
+  .lbl {
+    color: var(--dim);
+    font-size: 12px;
+    font-weight: 400;
+  }
+
+  .val {
+    color: var(--fg);
+    font-family: 'Consolas', 'Segoe UI Variable Text', monospace;
+    font-size: 14px;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+  }
+  .val.warm { color: var(--warm); }
+  .val.hot  { color: var(--hot); }
+
+  /* 网络：上行/下行竖向两行 */
+  .col-net {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    align-items: flex-start;
+    order: -1;
+    min-width: 52px;
+  }
+  .up, .down {
+    font-family: 'Consolas', monospace;
+    font-size: 13px;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+    line-height: 1.08;
+  }
+  .up   { color: var(--up); }
+  .down { color: var(--down); }
+</style>
+</head>
+<body>
+<div id="bar">
+  <div class="col-main">
+    <div class="row">
+      <span class="item"><span class="lbl">CPU</span><span class="val" id="cpu-t">--</span><span class="lbl">°C</span></span>
+      <span class="item"><span class="lbl">GPU</span><span class="val" id="gpu-t">--</span><span class="lbl">°C</span></span>
+      <span class="item"><span class="lbl">整机</span><span class="val" id="total-w">--</span><span class="lbl">W</span></span>
+    </div>
+    <div class="row">
+      <span class="item"><span class="lbl">CPU</span><span class="val" id="cpu-w">--</span><span class="lbl">W</span></span>
+      <span class="item"><span class="lbl">GPU</span><span class="val" id="gpu-w">--</span><span class="lbl">W</span></span>
+      <span class="item"><span class="lbl">电池</span><span class="val" id="bat">--</span></span>
+    </div>
+  </div>
+  <div class="col-net">
+    <span class="up" id="net-up">↑0</span>
+    <span class="down" id="net-down">↓0</span>
+  </div>
+</div>
+<script>
+/* ============================================================================
+ *  硬件监控条 (hw-bar) —— WebView2 前端脚本
+ *  ----------------------------------------------------------------------------
+ *  职责：
+ *    1. 订阅 OpenRevo telemetry，渲染 CPU/GPU 温度功耗与电池状态
+ *    2. 每秒轮询 sidecar (127.0.0.1:18945)，拿网络速度与电池剩余时间
+ *    3. 测量内容实际宽度并上报，让 sidecar 把窗口缩到正好大小
+ *
+ *  注意：
+ *    · 本脚本运行在浏览器沙箱里，不能调用任何 Win32 API
+ *    · 窗口定位、任务栏嵌入由 sidecar 的守护线程负责，前端不参与
+ * ========================================================================== */
+(function () {
+  'use strict';
+
+  var PLUGIN_ID = 'hw-bar';
+
+  /* sidecar HTTP 接口。若改端口，manifest.json 的 service.port 要同步改 */
+  var API = 'http://127.0.0.1:18945/api/all';
+
+  var hw = {
+    cpu_temp: null, gpu_temp: null,
+    cpu_power_w: null, gpu_power_w: null,
+    battery_level: null, is_charging: null, is_ac_online: null
+  };
+  /* sidecar 轮询回来的数据 */
+  var net = {
+    up: 0,                 // 上行字节/秒
+    down: 0,               // 下行字节/秒
+    runtimeMin: -1,        // 电池剩余分钟，-1 表示无法估算
+    powerW: -1,            // 整机真实功耗（W），仅放电时有效
+    onBattery: false       // 是否正在用电池供电
+  };
+
+  function invoke(cmd, args) {
+    args = args || {};
+    try {
+      if (window.OpenRevo && window.OpenRevo.invoke) return window.OpenRevo.invoke(cmd, args);
+      if (window.__TAURI__ && window.__TAURI__.core && window.__TAURI__.core.invoke) return window.__TAURI__.core.invoke(cmd, args);
+      if (window.parent && window.parent.__OPENREVO_BRIDGE__ && window.parent.__OPENREVO_BRIDGE__.invoke) return window.parent.__OPENREVO_BRIDGE__.invoke(cmd, args);
+    } catch (e) {}
+    return Promise.resolve(null);
+  }
+
+  function $(id) { return document.getElementById(id); }
+  function fmtW(v) { return (v == null) ? '--' : String(Math.round(v)); }
+
+  // K/M/G 自动进位，带 /s
+  function fmtSpeed(bps) {
+    if (!bps || bps < 512) return '0';
+    if (bps < 1048576) return Math.round(bps / 1024) + 'K/s';
+    if (bps < 1073741824) return (bps / 1048576).toFixed(1) + 'M/s';
+    return (bps / 1073741824).toFixed(2) + 'G/s';
+  }
+
+  function fmtBattery(charging) {
+    if (charging) return 'AC';
+    var m = net.runtimeMin;
+    if (!m || m < 0 || m > 1440) return '--';
+    var h = Math.floor(m / 60), mm = m % 60;
+    return h > 0 ? (h + 'h' + (mm < 10 ? '0' + mm : mm)) : (m + 'm');
+  }
+
+  function heatClass(t) {
+    if (t == null) return '';
+    if (t >= 85) return 'hot';
+    if (t >= 70) return 'warm';
+    return '';
+  }
+
+  var lastWidth = 0;
+  function reportWidth() {
+    try {
+      var bar = document.getElementById('bar');
+      if (!bar) return;
+      var w = Math.ceil(bar.getBoundingClientRect().width) + 2;
+      if (w < 120 || w > 1400) return;
+      if (Math.abs(w - lastWidth) < 2) return;
+      lastWidth = w;
+      var xhr = new XMLHttpRequest();
+      xhr.open('GET', 'http://127.0.0.1:18945/api/resize?w=' + w, true);
+      xhr.timeout = 1000;
+      xhr.send();
+    } catch (e) {}
+  }
+
+  function render() {
+    var cpuT = hw.cpu_temp, gpuT = hw.gpu_temp;
+    var cpuW = hw.cpu_power_w, gpuW = hw.gpu_power_w;
+
+    // 整机功耗取值策略：
+    //   放电中 —— 用电池 DischargeRate（ACPI 实测整机功率，最准）
+    //   插电中 —— 回退到 CPU+GPU 相加（近似值，偏低 10~20W）
+    var totalW;
+    if (net.onBattery && net.powerW > 0) {
+      totalW = net.powerW;
+    } else {
+      totalW = (cpuW != null || gpuW != null) ? (cpuW || 0) + (gpuW || 0) : null;
+    }
+
+    var e1 = $('cpu-t');
+    e1.textContent = (cpuT == null) ? '--' : String(Math.round(cpuT));
+    e1.className = 'val ' + heatClass(cpuT);
+
+    var e2 = $('gpu-t');
+    e2.textContent = (gpuT == null) ? '--' : String(Math.round(gpuT));
+    e2.className = 'val ' + heatClass(gpuT);
+
+    $('total-w').textContent = fmtW(totalW);
+    $('cpu-w').textContent = fmtW(cpuW);
+    $('gpu-w').textContent = fmtW(gpuW);
+
+    var charging = (hw.is_ac_online === true) || (hw.is_charging === true);
+    var eb = $('bat');
+    eb.textContent = fmtBattery(charging);
+    eb.className = 'val' + (charging ? '' : ' warm');
+
+    $('net-up').textContent = '↑' + fmtSpeed(net.up);
+    $('net-down').textContent = '↓' + fmtSpeed(net.down);
+
+    reportWidth();
+  }
+
+  function pollNet() {
+    var xhr = new XMLHttpRequest();
+    xhr.open('GET', API, true);
+    xhr.timeout = 2000;
+    xhr.onreadystatechange = function () {
+      if (xhr.readyState === 4 && xhr.status === 200) {
+        try {
+          var j = JSON.parse(xhr.responseText);
+          net.up = j.up || 0;
+          net.down = j.down || 0;
+          net.runtimeMin = (typeof j.runtimeMin === 'number') ? j.runtimeMin : -1;
+          net.powerW = (typeof j.powerW === 'number') ? j.powerW : -1;
+          net.onBattery = (j.onBattery === true);
+          render();
+        } catch (e) {}
+      }
+    };
+    xhr.onerror = function () {};
+    xhr.ontimeout = function () {};
+    try { xhr.send(); } catch (e) {}
+  }
+
+  function applyState(data) {
+    if (!data || typeof data !== 'object') return;
+    var keys = ['cpu_temp','gpu_temp','cpu_power_w','gpu_power_w','battery_level','is_charging','is_ac_online'];
+    for (var i = 0; i < keys.length; i++) {
+      if (data[keys[i]] !== undefined) hw[keys[i]] = data[keys[i]];
+    }
+    render();
+  }
+
+  window.addEventListener('openrevo-telemetry', function (e) { applyState(e.detail); });
+
+  try {
+    var listen = (window.__TAURI__ && window.__TAURI__.event && window.__TAURI__.event.listen)
+      || (window.parent && window.parent.__OPENREVO_BRIDGE__ && window.parent.__OPENREVO_BRIDGE__.listen);
+    if (listen) listen('hardware-state-updated', function (e) { applyState(e.payload); });
+  } catch (e) {}
+
+  (function init() {
+    render();
+    invoke('widget_ready', { pluginId: PLUGIN_ID }).then(function () {
+      return invoke('get_hardware_status');
+    }).then(function (snap) {
+      if (snap) applyState(snap);
+    }).catch(function () {});
+    setTimeout(reportWidth, 300);
+    pollNet();
+    setInterval(pollNet, 1000);
+  })();
+})();
+</script>
+</body>
+</html>

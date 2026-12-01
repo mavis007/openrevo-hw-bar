@@ -1,0 +1,44 @@
+{
+  "id": "hw-bar",
+  "name": "硬件监控条",
+  "version": "1.4.0",
+  "author": "Little Code Sauce",
+  "description": "CPU/GPU 温度与功耗、整机功耗、电池剩余时间、网络上下行速度的双行任务栏监控条",
+  "plugin_type": "widget",
+  "entry": "index.html",
+  "min_host_version": "0.9.3",
+  "window": {
+    "width": 420,
+    "height": 46,
+    "transparent": true,
+    "always_on_top": true,
+    "resizable": false,
+    "skip_taskbar": true,
+    "decorations": false
+  },
+  "telemetry": {
+    "enabled": true,
+    "desiredIntervalMs": 1000,
+    "sensors": [
+      "cpu_temp",
+      "gpu_temp",
+      "cpu_power_w",
+      "gpu_power_w",
+      "battery_level",
+      "is_charging",
+      "is_ac_online"
+    ]
+  },
+  "service": {
+    "executable": "server/netmon2.exe",
+    "port": 18945,
+    "health_url": "http://127.0.0.1:18945/ping",
+    "elevated": true,
+    "auto_start": true,
+    "auto_stop": true,
+    "description": "网络吞吐量与电池剩余时间采样服务"
+  },
+  "permissions": [
+    "telemetry:read"
+  ]
+}
