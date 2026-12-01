@@ -432,28 +432,45 @@ namespace NetMon
                 if (wW <= 0 || wH <= 0) return;
 
                 // --- 计算锚点 ---
+                //
+                // 注意：Windows 11 的任务栏是 XAML 渲染的，TrayNotifyWnd 只是个桩窗口，
+                // 它的 GetWindowRect 在系统重启/explorer 重启后可能返回垃圾值
+                // （实测出现过 Left = -6229 这种屏幕外的值），
+                // 直接拿去算会让挂件被推到屏幕外。所以必须做有效性校验。
+                RECT tr;
+                GetWindowRect(tray, out tr);
+                int taskW = tr.Right - tr.Left;
+                int taskH = tr.Bottom - tr.Top;
+                if (taskW <= 0 || taskH <= 0) return;
+
                 IntPtr notify = FindWindowExW(tray, IntPtr.Zero, "TrayNotifyWnd", null);
-                int anchorLeft;
-                int anchorH;
+                int anchorLeft = -1;
+                int anchorH = taskH;
 
                 if (notify != IntPtr.Zero)
                 {
                     RECT nr;
-                    GetWindowRect(notify, out nr);
-                    anchorLeft = nr.Left;
-                    anchorH    = nr.Bottom - nr.Top;
+                    if (GetWindowRect(notify, out nr))
+                    {
+                        // 只接受「落在任务栏范围内」且高度合理的值
+                        if (nr.Left >= 0 && nr.Left <= taskW && (nr.Bottom - nr.Top) > 20)
+                        {
+                            anchorLeft = nr.Left;
+                            anchorH = nr.Bottom - nr.Top;
+                        }
+                    }
                 }
-                else
-                {
-                    // 找不到托盘容器时退化为「屏幕右边缘 - 300px」估算
-                    RECT tr;
-                    GetWindowRect(tray, out tr);
-                    anchorLeft = tr.Right - 300;
-                    anchorH    = tr.Bottom - tr.Top;
-                }
+
+                // 校验失败时回退到「任务栏右边缘 - 300px」的经验值
+                if (anchorLeft < 0) anchorLeft = taskW - 300;
 
                 int targetX = anchorLeft - wW;          // 右边缘贴紧托盘左边界
                 int targetY = (anchorH - wH) / 2;       // 任务栏内垂直居中
+
+                // 最终钳制：绝不允许窗口跑到任务栏可视范围之外
+                if (targetX < 0) targetX = 0;
+                if (targetX + wW > taskW) targetX = taskW - wW;
+                if (targetX < 0) targetX = 0;
                 if (targetY < 0) targetY = 0;
 
                 // --- 动作 1：父窗口校正 ---
