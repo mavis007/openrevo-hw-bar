@@ -20,6 +20,7 @@
 // ============================================================================
 
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Net;
 using System.Net.NetworkInformation;
@@ -154,15 +155,88 @@ namespace NetMon
         /// <summary>日志文件路径（静态，供异常处理使用）</summary>
         static string _logPath = null;
 
-        /// <summary>写一行诊断日志，失败静默</summary>
+        // --------------------------------------------------------------------
+        // 异步日志
+        // --------------------------------------------------------------------
+        // 为什么不用 File.AppendAllText 直接写：
+        //   旧实现是同步写盘，且排在 HTTP 响应之前。磁盘一忙（杀毒、OneDrive
+        //   同步）就会把响应拖到 2 秒超时之外，前端于是冻在上一帧 —— 这正是
+        //   「网速显示卡住」的根因之一。现在改为入队 + 后台线程批量落盘，
+        //   请求路径上只做一次内存操作。
+
+        /// <summary>待写日志条目队列</summary>
+        static readonly Queue<string> _logQueue = new Queue<string>();
+        /// <summary>保护日志队列的锁</summary>
+        static readonly object _logLock = new object();
+        /// <summary>唤醒写盘线程的自动事件</summary>
+        static readonly AutoResetEvent _logSignal = new AutoResetEvent(false);
+
+        /// <summary>累计处理的 HTTP 请求数</summary>
+        static long _reqCount = 0;
+        /// <summary>累计错误数</summary>
+        static long _errCount = 0;
+
+        /// <summary>日志文件超过该大小后轮转，防止无限增长</summary>
+        const long LOG_MAX_BYTES = 512 * 1024;
+
+        /// <summary>
+        /// 追加一条日志（仅入队，不碰磁盘）。正常请求不再逐条记录，
+        /// 只记启动、错误与每分钟心跳，避免日志噪音与写盘压力。
+        /// </summary>
         static void LogLine(string msg)
         {
-            try
+            lock (_logLock)
             {
-                if (_logPath != null)
-                    File.AppendAllText(_logPath, "[" + DateTime.Now.ToString("HH:mm:ss") + "] " + msg + Environment.NewLine);
+                // 队列失控保护：极端情况下宁可丢弃最旧的
+                if (_logQueue.Count > 2000) _logQueue.Dequeue();
+                _logQueue.Enqueue("[" + DateTime.Now.ToString("HH:mm:ss") + "] " + msg);
             }
-            catch { }
+            _logSignal.Set();
+        }
+
+        /// <summary>
+        /// 日志写盘线程：积攒的条目批量落盘，按大小轮转。
+        /// </summary>
+        static void LogWriterLoop()
+        {
+            var sb = new StringBuilder();
+            while (true)
+            {
+                try
+                {
+                    _logSignal.WaitOne(1000);
+
+                    string batch = null;
+                    lock (_logLock)
+                    {
+                        if (_logQueue.Count > 0)
+                        {
+                            sb.Length = 0;
+                            while (_logQueue.Count > 0)
+                                sb.Append(_logQueue.Dequeue()).Append(Environment.NewLine);
+                            batch = sb.ToString();
+                        }
+                    }
+
+                    if (batch != null && _logPath != null)
+                        File.AppendAllText(_logPath, batch);
+
+                    // --- 轮转 ---
+                    if (_logPath != null)
+                    {
+                        var fi = new FileInfo(_logPath);
+                        if (fi.Exists && fi.Length > LOG_MAX_BYTES)
+                        {
+                            string bak = _logPath + ".old";
+                            try { if (File.Exists(bak)) File.Delete(bak); } catch { }
+                            try { File.Move(_logPath, bak); } catch { }
+                            File.WriteAllText(_logPath,
+                                "[" + DateTime.Now.ToString("HH:mm:ss") + "] rotated" + Environment.NewLine);
+                        }
+                    }
+                }
+                catch { /* 日志线程自身绝不允许崩溃 */ }
+            }
         }
 
         // ====================================================================
@@ -174,6 +248,9 @@ namespace NetMon
         /// 遍历所有已启用的物理网卡（排除回环与隧道），累加收发字节数，
         /// 与上一轮做差分并除以时间间隔，得到字节/秒速率。
         /// </summary>
+        /// <summary>上一次记录网卡采样异常的时间，用于限频</summary>
+        static DateTime _lastNetErrLog = DateTime.MinValue;
+
         static void SampleNet()
         {
             try
@@ -217,7 +294,17 @@ namespace NetMon
                     _lastTime = now;
                 }
             }
-            catch { }
+            catch (Exception ex)
+            {
+                // 不再静默：限频记录，30 秒内最多一条，避免日志刷屏
+                Interlocked.Increment(ref _errCount);
+                var now = DateTime.Now;
+                if ((now - _lastNetErrLog).TotalSeconds >= 30)
+                {
+                    _lastNetErrLog = now;
+                    LogLine("NET ERR " + ex.GetType().Name + ": " + ex.Message);
+                }
+            }
         }
 
         // ====================================================================
@@ -561,6 +648,11 @@ namespace NetMon
             }
             catch { }
 
+            // 日志写盘线程（1 秒批量 flush 一次，请求路径上不再碰磁盘）
+            var logTh = new Thread(new ThreadStart(LogWriterLoop));
+            logTh.IsBackground = true;
+            logTh.Start();
+
             // 建立初始基准
             SampleNet();
             SampleBattery();
@@ -573,6 +665,22 @@ namespace NetMon
             new Timer(_ => SampleNet(),          null, 1000, 1000);
             new Timer(_ => SampleBattery(),      null, 5000, 5000);
             new Timer(_ => SampleBatteryPower(), null, 2000, 2000);
+
+            // 心跳：每分钟记一次健康状态，出问题时能从日志判断
+            // 是采样停了、请求没进来，还是守护线程挂了。
+            new Timer(_ =>
+            {
+                try
+                {
+                    LogLine(string.Format(
+                        "HB rx={0:F0} tx={1:F0} reqs={2} errs={3} docked={4}",
+                        _rxSpeed, _txSpeed,
+                        Interlocked.Read(ref _reqCount),
+                        Interlocked.Read(ref _errCount),
+                        _cachedWidget != IntPtr.Zero ? "Y" : "N"));
+                }
+                catch { }
+            }, null, 60000, 60000);
 
             // 任务栏守护线程（后台线程，随主线程退出）
             var th = new Thread(new ThreadStart(DockLoop));
@@ -603,98 +711,121 @@ namespace NetMon
             }
 
             // --- 请求处理循环 ---
+            // 每个连接交给线程池，而不是在当前线程串行处理。
+            // 旧实现是 Accept → 读 → 写 → 关 一气呵成，任何一个慢请求
+            // （磁盘忙、GC、WMI 抖动）都会把后续请求全堵在 backlog 里，
+            // 前端 XHR 一旦超过 2 秒就冻在上一帧 —— 这就是「网速卡住」。
             while (true)
             {
                 TcpClient client = null;
                 try
                 {
                     client = listener.AcceptTcpClient();
-                    client.ReceiveTimeout = 3000;
-                    client.SendTimeout   = 3000;
-                    var stream = client.GetStream();
-
-                    // 极简 HTTP：只解析请求行的方法与路径
-                    var buf = new byte[4096];
-                    int n = stream.Read(buf, 0, buf.Length);
-                    string path = "/";
-                    if (n > 0)
-                    {
-                        var req = Encoding.ASCII.GetString(buf, 0, n);
-                        int nl = req.IndexOf('\n');
-                        var firstLine = nl > 0 ? req.Substring(0, nl) : req;
-                        var parts = firstLine.Split(' ');
-                        if (parts.Length >= 2) path = parts[1].ToLowerInvariant();
-                    }
-
-                    LogLine("REQ " + path);
-
-                    
-
-                    // --- 路由 ---
-                    string body;
-                    if (path == "/ping" || path == "/health")
-                    {
-                        body = "{\"ok\":true}";
-                    }
-                    else if (path.StartsWith("/api/resize"))
-                    {
-                        // 前端测量内容宽度后上报，这里直接改窗口宽度。
-                        // 守护线程会在下一轮把新宽度的窗口重新贴回托盘左边。
-                        int newW = 0;
-                        int qi = path.IndexOf('?');
-                        if (qi > 0)
-                        {
-                            foreach (var kv in path.Substring(qi + 1).Split('&'))
-                            {
-                                var p = kv.Split('=');
-                                if (p.Length == 2 && p[0] == "w") int.TryParse(p[1], out newW);
-                            }
-                        }
-
-                        if (newW >= 120 && newW <= 1400)
-                        {
-                            IntPtr wg = FindWidget();
-                            if (wg != IntPtr.Zero)
-                            {
-                                RECT wr2;
-                                GetWindowRect(wg, out wr2);
-                                int hh2 = wr2.Bottom - wr2.Top;
-                                SetWindowPos(wg, IntPtr.Zero, 0, 0, newW, hh2,
-                                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
-                            }
-                        }
-                        body = "{\"ok\":true,\"w\":" + newW + "}";
-                    }
-                    else if (path.StartsWith("/api/"))
-                    {
-                        body = Json();
-                    }
-                    else
-                    {
-                        body = "{\"error\":\"not found\"}";
-                    }
-
-                    // --- 写响应 ---
-                    var bodyBytes = Encoding.UTF8.GetBytes(body);
-                    var header = "HTTP/1.1 200 OK\r\n"
-                        + "Content-Type: application/json; charset=utf-8\r\n"
-                        + "Content-Length: " + bodyBytes.Length + "\r\n"
-                        + "Access-Control-Allow-Origin: *\r\n"
-                        + "Cache-Control: no-store\r\n"
-                        + "Connection: close\r\n\r\n";
-                    var headerBytes = Encoding.ASCII.GetBytes(header);
-                    stream.Write(headerBytes, 0, headerBytes.Length);
-                    stream.Write(bodyBytes, 0, bodyBytes.Length);
-                    stream.Flush();
+                    ThreadPool.QueueUserWorkItem(HandleClient, client);
                 }
                 catch (Exception ex)
                 {
-                    LogLine("REQ ERR: " + ex.GetType().Name + ": " + ex.Message);
+                    Interlocked.Increment(ref _errCount);
+                    LogLine("ACCEPT ERR: " + ex.GetType().Name + ": " + ex.Message);
+                    try { if (client != null) client.Close(); } catch { }
+                    Thread.Sleep(100);
                 }
-                finally
+            }
+        }
+
+        /// <summary>
+        /// 处理一个 HTTP 连接（在线程池线程中执行）。
+        /// 正常请求不写日志，只有错误才记一条，避免每秒写盘。
+        /// </summary>
+        static void HandleClient(object state)
+        {
+            var client = (TcpClient)state;
+            try
+            {
+                client.ReceiveTimeout = 3000;
+                client.SendTimeout   = 3000;
+                var stream = client.GetStream();
+
+                // 极简 HTTP：只解析请求行的方法与路径
+                var buf = new byte[4096];
+                int n = stream.Read(buf, 0, buf.Length);
+                string path = "/";
+                if (n > 0)
                 {
-                    if (client != null) { try { client.Close(); } catch { } }
+                    var req = Encoding.ASCII.GetString(buf, 0, n);
+                    int nl = req.IndexOf('\n');
+                    var firstLine = nl > 0 ? req.Substring(0, nl) : req;
+                    var parts = firstLine.Split(' ');
+                    if (parts.Length >= 2) path = parts[1].ToLowerInvariant();
                 }
+
+                Interlocked.Increment(ref _reqCount);
+
+                // --- 路由 ---
+                string body;
+                if (path == "/ping" || path == "/health")
+                {
+                    body = "{\"ok\":true}";
+                }
+                else if (path.StartsWith("/api/resize"))
+                {
+                    // 前端测量内容宽度后上报，这里直接改窗口宽度。
+                    // 守护线程会在下一轮把新宽度的窗口重新贴回托盘左边。
+                    int newW = 0;
+                    int qi = path.IndexOf('?');
+                    if (qi > 0)
+                    {
+                        foreach (var kv in path.Substring(qi + 1).Split('&'))
+                        {
+                            var p = kv.Split('=');
+                            if (p.Length == 2 && p[0] == "w") int.TryParse(p[1], out newW);
+                        }
+                    }
+
+                    if (newW >= 120 && newW <= 1400)
+                    {
+                        IntPtr wg = FindWidget();
+                        if (wg != IntPtr.Zero)
+                        {
+                            RECT wr2;
+                            GetWindowRect(wg, out wr2);
+                            int hh2 = wr2.Bottom - wr2.Top;
+                            SetWindowPos(wg, IntPtr.Zero, 0, 0, newW, hh2,
+                                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+                        }
+                    }
+                    body = "{\"ok\":true,\"w\":" + newW + "}";
+                }
+                else if (path.StartsWith("/api/"))
+                {
+                    body = Json();
+                }
+                else
+                {
+                    body = "{\"error\":\"not found\"}";
+                }
+
+                // --- 写响应 ---
+                var bodyBytes = Encoding.UTF8.GetBytes(body);
+                var header = "HTTP/1.1 200 OK\r\n"
+                    + "Content-Type: application/json; charset=utf-8\r\n"
+                    + "Content-Length: " + bodyBytes.Length + "\r\n"
+                    + "Access-Control-Allow-Origin: *\r\n"
+                    + "Cache-Control: no-store\r\n"
+                    + "Connection: close\r\n\r\n";
+                var headerBytes = Encoding.ASCII.GetBytes(header);
+                stream.Write(headerBytes, 0, headerBytes.Length);
+                stream.Write(bodyBytes, 0, bodyBytes.Length);
+                stream.Flush();
+            }
+            catch (Exception ex)
+            {
+                Interlocked.Increment(ref _errCount);
+                LogLine("REQ ERR: " + ex.GetType().Name + ": " + ex.Message);
+            }
+            finally
+            {
+                try { client.Close(); } catch { }
             }
         }
     }

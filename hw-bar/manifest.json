@@ -1,7 +1,7 @@
 {
   "id": "hw-bar",
   "name": "硬件监控条",
-  "version": "1.5.0",
+  "version": "1.6.0",
   "author": "Little Code Sauce",
   "description": "CPU/GPU 温度与功耗、整机功耗、电池剩余时间、网络上下行速度的双行任务栏监控条",
   "plugin_type": "widget",

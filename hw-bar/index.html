@@ -97,6 +97,11 @@
   }
   .up   { color: var(--up); }
   .down { color: var(--down); }
+  /* sidecar 连续无响应时的降级显示，一眼能看出「是断了」而不是「没流量」 */
+  .up.bad, .down.bad {
+    color: var(--hot);
+    opacity: 0.55;
+  }
 </style>
 </head>
 <body>
@@ -236,10 +241,24 @@
     eb.textContent = fmtBattery(charging);
     eb.className = 'val' + (charging ? '' : ' warm');
 
-    $('net-up').textContent = '↑' + fmtSpeed(net.up);
-    $('net-down').textContent = '↓' + fmtSpeed(net.down);
+    // 连续 3 次拿不到 sidecar 数据就显示 --，避免「冻在旧值看起来像卡住」
+    var netOk = netFail < 3;
+    var upEl = $('net-up'), downEl = $('net-down');
+    upEl.textContent   = '↑' + (netOk ? fmtSpeed(net.up)   : '--');
+    downEl.textContent = '↓' + (netOk ? fmtSpeed(net.down) : '--');
+    upEl.className   = 'up'   + (netOk ? '' : ' bad');
+    downEl.className = 'down' + (netOk ? '' : ' bad');
 
     reportWidth();
+  }
+
+  /* 网速轮询的连续失败次数。成功一次就清零。 */
+  var netFail = 0;
+
+  /* 失败计数，只在跨过阈值时触发一次重绘，不刷屏 */
+  function netFailTick() {
+    netFail++;
+    if (netFail === 3) render();
   }
 
   function pollNet() {
@@ -255,13 +274,14 @@
           net.runtimeMin = (typeof j.runtimeMin === 'number') ? j.runtimeMin : -1;
           net.powerW = (typeof j.powerW === 'number') ? j.powerW : -1;
           net.onBattery = (j.onBattery === true);
+          netFail = 0;
           render();
-        } catch (e) {}
+        } catch (e) { netFailTick(); }
       }
     };
-    xhr.onerror = function () {};
-    xhr.ontimeout = function () {};
-    try { xhr.send(); } catch (e) {}
+    xhr.onerror = function () { netFailTick(); };
+    xhr.ontimeout = function () { netFailTick(); };
+    try { xhr.send(); } catch (e) { netFailTick(); }
   }
 
   function applyState(data) {
